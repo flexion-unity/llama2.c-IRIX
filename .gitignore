@@ -6,3 +6,6 @@ stories110M.bin
 
 # Object files
 *.o
+
+# Executables
+run.*
