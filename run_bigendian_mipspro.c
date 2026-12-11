@@ -3,6 +3,8 @@
    
    Modified by flexion for IRIX/MIPS.
 
+   2026-12-11 - SmolLM2 support: bfloat16 weights, byte level BPE tokenizer, ChatML. See convert_smollm2.py
+                The model file is not mapped as a whole anymore, only the embedding table.
    2026-12-10 - Faster: packed weights, 8-row matmul kernel, persistent pinned threads, NUMA placement,
                 no classifier for prompt tokens. Fixed prompt encoding and tokenizer scores.
    2024-08-17 - modified by flexion for MIPSpro compiler. big endian.
@@ -24,6 +26,7 @@
 */
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <math.h>
@@ -41,7 +44,7 @@ int CPU_COUNT = 0;  // number of threads, -c option. 0 = one per online CPU
 int silent = 0;  // suppress chat output (in benchmark mode)
 
 // The model and tokenizer files are little endian. On big endian hosts (IRIX) every
-// 32-bit value has to be swapped whiledozendozendozen loading. Little endian hosts are only supported
+// 32-bit value has to be swapped while loading. Little endian hosts are only supported
 // so the program can be tested off-target.
 #if defined(__sgi) || defined(_MIPSEB) || defined(__MIPSEB__) || \
     (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -71,10 +74,55 @@ static float le_float(unsigned int u) {
     return bits.f;
 }
 
-static void load_weights(float* out, const unsigned int* raw, int count) {
+// Types of the weights in the model file
+#define DTYPE_FLOAT32 0
+#define DTYPE_BFLOAT16 1  // the upper half of a float32
+
+static int value_size(int dtype) {
+    return dtype == DTYPE_BFLOAT16 ? 2 : 4;
+}
+
+// convert count consecutive values of the file and store them stride floats apart
+static void load_weights(float* out, int stride, const void* raw, int count, int dtype) {
     int i;
-    for (i = 0; i < count; i++) {
-        out[i] = le_float(raw[i]);
+    if (dtype == DTYPE_BFLOAT16) {
+        const unsigned char* b = raw;
+        union {
+            unsigned int u;
+            float f;
+        } bits;
+        for (i = 0; i < count; i++) {
+            bits.u = ((unsigned int)b[2 * i + 1] << 24) | ((unsigned int)b[2 * i] << 16);
+            out[(size_t)i * stride] = bits.f;
+        }
+    } else {
+        const unsigned int* u = raw;
+        for (i = 0; i < count; i++) {
+            out[(size_t)i * stride] = le_float(u[i]);
+        }
+    }
+}
+
+static void* checked_malloc(size_t size) {
+    void* mem = malloc(size);
+    if (!mem) {
+        fprintf(stderr, "malloc failed!\n");
+        exit(EXIT_FAILURE);
+    }
+    return mem;
+}
+
+static void read_at(int fd, void* buffer, size_t size, off_t offset) {
+    char* out = buffer;
+    while (size > 0) {
+        ssize_t n = pread(fd, out, size, offset);
+        if (n <= 0) {
+            fprintf(stderr, "cannot read the model file%s\n", n == 0 ? ", it is too short" : "");
+            exit(EXIT_FAILURE);
+        }
+        out += n;
+        offset += n;
+        size -= n;
     }
 }
 
@@ -82,15 +130,20 @@ static void load_weights(float* out, const unsigned int* raw, int count) {
 // placed on some NUMA node, and munmap() really gives it back.
 static void* map_pages(size_t size) {
     void* mem;
+    int err;
     int fd = open("/dev/zero", O_RDWR);
     if (fd == -1) {
         fprintf(stderr, "cannot open /dev/zero\n");
         exit(EXIT_FAILURE);
     }
     mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    err = errno;
     close(fd);
     if (mem == MAP_FAILED) {
-        fprintf(stderr, "out of memory (%lu bytes)\n", (unsigned long)size);
+        fprintf(stderr, "out of memory (%lu bytes): %s\n", (unsigned long)size, strerror(err));
+        if (sizeof(void*) == 4) {
+            fprintf(stderr, "This is a 32 bit program. Larger models need a 64 bit one: make <target> ABI=-64\n");
+        }
         exit(EXIT_FAILURE);
     }
     return mem;
@@ -312,8 +365,8 @@ static void start_pool(int threads) {
 typedef struct {
     int rows;
     int cols;
-    const unsigned int* raw;  // little endian, row by row, in the mapped model file
-    float** part;             // each thread's packed panels in host byte order
+    off_t offset;  // in the model file. little endian, row by row
+    float** part;  // each thread's packed panels in host byte order
 } Matrix;
 
 static int matrix_panels(const Matrix* m) {
@@ -346,24 +399,32 @@ static size_t panel_floats(const Matrix* m) {
     return (size_t)m->cols * PANEL;
 }
 
-static void pack_panels(const Matrix* m, float* out, int first, int last) {
-    int p;
-    int j;
-    int k;
-    for (p = first; p < last; p++) {
-        const unsigned int* row = m->raw + (size_t)p * PANEL * m->cols;
-        int rows = m->rows - p * PANEL;
-        if (rows > PANEL) rows = PANEL;
-        for (j = 0; j < m->cols; j++) {
-            for (k = 0; k < rows; k++) {
-                out[k] = le_float(row[(size_t)k * m->cols + j]);
-            }
-            for (; k < PANEL; k++) {
-                out[k] = 0.0f;
-            }
-            out += PANEL;
+#define READ_SIZE (256 * 1024)
+
+// Reads the file piece by piece. Having it mapped next to the packed weights would need
+// too much address space for larger models, n32 programs only have 2 GB.
+static void pack_panels(const Matrix* m, float* out, int first, int last, int fd, int dtype) {
+    size_t row_size = (size_t)m->cols * value_size(dtype);
+    int rows_at_once = (int)(READ_SIZE / (row_size * PANEL)) * PANEL;
+    int row = first * PANEL;
+    int end = last * PANEL;  // including the padding
+    char* buffer;
+    if (rows_at_once < PANEL) rows_at_once = PANEL;
+    buffer = checked_malloc(rows_at_once * row_size);
+    while (row < end) {
+        int count = m->rows - row;
+        int i;
+        if (count > rows_at_once) count = rows_at_once;
+        if (count > end - row) count = end - row;
+        read_at(fd, buffer, count * row_size, m->offset + (off_t)row * row_size);
+        for (i = 0; i < count; i++) {
+            load_weights(out + i / PANEL * panel_floats(m) + i % PANEL, PANEL, buffer + i * row_size, m->cols, dtype);
         }
+        // out comes from map_pages(), so the padding of the last panel is already zero
+        out += (count + PANEL - 1) / PANEL * panel_floats(m);
+        row += (count + PANEL - 1) / PANEL * PANEL;
     }
+    free(buffer);
 }
 
 // Compute the output rows of panels first..last-1; w points to panel "first".
@@ -449,11 +510,23 @@ typedef struct {
     int n_kv_heads;  // number of key/value heads (can be < query heads because of multiquery)
     int vocab_size;  // vocabulary size, usually 256 (byte-level)
     int seq_len;     // max sequence length
+    // not in the header of the original llama2.c files:
+    int shared_weights;  // the classifier is the token embedding table
+    int dtype;           // DTYPE_... of the weights
+    int tokenizer;       // TOKENIZER_...
+    int chat_template;   // CHAT_...
+    float rope_theta;
+    float norm_eps;
 } Config;
+
+#define TOKENIZER_SENTENCEPIECE 0
+#define TOKENIZER_BPE 1
+#define CHAT_LLAMA2 0
+#define CHAT_CHATML 1
 
 typedef struct {
     // token embedding table (vocab_size, dim), left in the mapped file. rows are converted on use
-    const unsigned int* token_embedding_table;
+    const char* token_embedding_table;
     // weights for rmsnorms
     float* rms_att_weight;    // (layer, dim) rmsnorm weights
     float* rms_ffn_weight;    // (layer, dim)
@@ -499,9 +572,9 @@ typedef struct {
     TransformerWeights weights;  // the weights of the model
     RunState state;              // buffers for the "wave" of activations in the forward pass
     // some more state needed to properly clean up the memory mapping (sigh)
-    int fd;             // file descriptor for memory mapping
-    float* data;        // memory mapped data pointer
-    ssize_t file_size;  // size of the checkpoint file in bytes
+    int fd;           // file descriptor of the model
+    char* data;       // memory mapped start of the file, up to the end of the embedding table
+    size_t map_size;  // size of the mapping in bytes
 } Transformer;
 
 // Starts on its own L2 line, so that threads writing to different buffers do not interfere
@@ -538,7 +611,7 @@ void malloc_run_state(RunState* s, Config* p) {
     s->att = float_buffer((size_t)p->n_heads * p->seq_len);
     s->logits = float_buffer(p->vocab_size);
     for (i = 0; i < head_size / 2; i++) {
-        s->freq[i] = 1.0f / powf(10000.0f, (2 * i) / (float)head_size);
+        s->freq[i] = 1.0f / powf(p->rope_theta, (2 * i) / (float)head_size);
     }
 }
 
@@ -561,67 +634,77 @@ void free_run_state(RunState* s) {
     munmap((void*)s->value_cache, s->cache_size);
 }
 
-static void* checked_malloc(size_t size) {
-    void* mem = malloc(size);
-    if (!mem) {
-        fprintf(stderr, "malloc failed!\n");
-        exit(EXIT_FAILURE);
-    }
-    return mem;
-}
-
-// describe the matrices of all layers, stored one after the other at ptr
-static const unsigned int* map_matrices(Matrix* first, int stride, int count, int rows, int cols,
-                                        const unsigned int* ptr) {
+// describe the matrices of all layers, stored one after the other at offset
+static off_t map_matrices(Matrix* first, int stride, int count, int rows, int cols, int size, off_t offset) {
     int l;
     for (l = 0; l < count; l++) {
         Matrix* m = first + l * stride;
         m->rows = rows;
         m->cols = cols;
-        m->raw = ptr;
+        m->offset = offset;
         m->part = NULL;
-        ptr += (size_t)rows * cols;
+        offset += (off_t)rows * cols * size;
     }
-    return ptr;
+    return offset;
+}
+
+// read weights that are not packed, and move on
+static off_t read_vector(Transformer* t, float** out, int count, off_t offset) {
+    size_t size = (size_t)count * value_size(t->config.dtype);
+    void* buffer = checked_malloc(size);
+    *out = checked_malloc(count * sizeof(float));
+    read_at(t->fd, buffer, size, offset);
+    load_weights(*out, 1, buffer, count, t->config.dtype);
+    free(buffer);
+    return offset + size;
 }
 
 // order within a layer, as used by forward()
 enum { WQ, WK, WV, WO, W1, W3, W2, LAYER_MATRICES };
 
-static void map_weights(TransformerWeights* w, Config* p, const unsigned int* ptr, int shared_weights) {
+#define LEGACY_HEADER_SIZE 28  // the original files start with 7 integers and nothing else
+#define HEADER_SIZE 256        // files written by convert_smollm2.py, see there
+#define MODEL_MAGIC 0x616b3432
+#define MODEL_VERSION 3  // 1 and 2 are used by llama2.c for other formats
+
+// find everything in the file, the embedding table is at offset "at". returns the end
+static off_t map_weights(Transformer* t, off_t at) {
+    TransformerWeights* w = &t->weights;
+    Config* p = &t->config;
+    int size = value_size(p->dtype);  // of a value
     int head_size = p->dim / p->n_heads;
     int kv_dim = p->n_kv_heads * head_size;
     int layers = p->n_layers;
     int count = layers * p->dim;
+    off_t embedding = at;
     Matrix* m;
 
     w->parts = 0;
     w->n_matrices = layers * LAYER_MATRICES + 1;
     w->matrices = m = checked_malloc(w->n_matrices * sizeof(Matrix));
     w->wcls = m + layers * LAYER_MATRICES;
-    w->rms_att_weight = checked_malloc(count * sizeof(float));
-    w->rms_ffn_weight = checked_malloc(count * sizeof(float));
-    w->rms_final_weight = checked_malloc(p->dim * sizeof(float));
 
     // this is the order in the file
-    w->token_embedding_table = ptr;
-    ptr += (size_t)p->vocab_size * p->dim;
-    load_weights(w->rms_att_weight, ptr, count);
-    ptr += count;
-    ptr = map_matrices(m + WQ, LAYER_MATRICES, layers, p->dim, p->dim, ptr);
-    ptr = map_matrices(m + WK, LAYER_MATRICES, layers, kv_dim, p->dim, ptr);
-    ptr = map_matrices(m + WV, LAYER_MATRICES, layers, kv_dim, p->dim, ptr);
-    ptr = map_matrices(m + WO, LAYER_MATRICES, layers, p->dim, p->dim, ptr);
-    load_weights(w->rms_ffn_weight, ptr, count);
-    ptr += count;
-    ptr = map_matrices(m + W1, LAYER_MATRICES, layers, p->hidden_dim, p->dim, ptr);
-    ptr = map_matrices(m + W2, LAYER_MATRICES, layers, p->dim, p->hidden_dim, ptr);
-    ptr = map_matrices(m + W3, LAYER_MATRICES, layers, p->hidden_dim, p->dim, ptr);
-    load_weights(w->rms_final_weight, ptr, p->dim);
-    ptr += p->dim;
-    ptr += p->seq_len * head_size / 2;  // skip what used to be freq_cis_real (for RoPE)
-    ptr += p->seq_len * head_size / 2;  // skip what used to be freq_cis_imag (for RoPE)
-    map_matrices(w->wcls, 1, 1, p->vocab_size, p->dim, shared_weights ? w->token_embedding_table : ptr);
+    w->token_embedding_table = t->data + embedding;
+    at += (off_t)p->vocab_size * p->dim * size;
+    at = read_vector(t, &w->rms_att_weight, count, at);
+    at = map_matrices(m + WQ, LAYER_MATRICES, layers, p->dim, p->dim, size, at);
+    at = map_matrices(m + WK, LAYER_MATRICES, layers, kv_dim, p->dim, size, at);
+    at = map_matrices(m + WV, LAYER_MATRICES, layers, kv_dim, p->dim, size, at);
+    at = map_matrices(m + WO, LAYER_MATRICES, layers, p->dim, p->dim, size, at);
+    at = read_vector(t, &w->rms_ffn_weight, count, at);
+    at = map_matrices(m + W1, LAYER_MATRICES, layers, p->hidden_dim, p->dim, size, at);
+    at = map_matrices(m + W2, LAYER_MATRICES, layers, p->dim, p->hidden_dim, size, at);
+    at = map_matrices(m + W3, LAYER_MATRICES, layers, p->hidden_dim, p->dim, size, at);
+    at = read_vector(t, &w->rms_final_weight, p->dim, at);
+    if (p->shared_weights) {
+        map_matrices(w->wcls, 1, 1, p->vocab_size, p->dim, size, embedding);
+        return at;
+    }
+    if (embedding == LEGACY_HEADER_SIZE) {
+        at += (off_t)p->seq_len * head_size * size;  // skip what used to be freq_cis_real and _imag (for RoPE)
+    }
+    return map_matrices(w->wcls, 1, 1, p->vocab_size, p->dim, size, at);
 }
 
 // Each thread packs the panels it is going to multiply into memory of its own. IRIX places
@@ -651,7 +734,7 @@ static void pack_task(void* arg, int thread) {
                 floats += (last - first) * panel_floats(m);
             } else {
                 m->part[thread] = out;
-                pack_panels(m, out, first, last);
+                pack_panels(m, out, first, last, t->fd, p->dtype);
                 out += (last - first) * panel_floats(m);
             }
         }
@@ -711,50 +794,85 @@ static void free_weights(TransformerWeights* w) {
     free(w->rms_final_weight);
 }
 
-void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weights,
-                     int* fd, float** data, ssize_t* file_size) {
-    int shared_weights;
-    FILE* file = fopen(checkpoint, "rb");
-    if (!file) {
-        fprintf(stderr, "Couldn't open file %s\n", checkpoint);
+static void read_config(Config* c, int fd, const char* path, int* header_size) {
+    unsigned int h[15];
+    int i;
+    int* legacy = (int*)h;
+    read_at(fd, h, LEGACY_HEADER_SIZE, 0);
+    for (i = 0; i < 7; i++) {
+        h[i] = LE32(h[i]);
+    }
+    if (h[0] == MODEL_MAGIC) {
+        if (h[1] != MODEL_VERSION) {
+            fprintf(stderr, "%s: unsupported file version %u\n", path, h[1]);
+            exit(EXIT_FAILURE);
+        }
+        read_at(fd, h, sizeof(h), 0);
+        *header_size = HEADER_SIZE;
+        legacy = (int*)h + 2;
+        c->rope_theta = le_float(h[13]);
+        c->norm_eps = le_float(h[14]);
+        for (i = 0; i < 13; i++) {
+            h[i] = LE32(h[i]);
+        }
+        c->shared_weights = h[9];
+        c->dtype = h[10];
+        c->tokenizer = h[11];
+        c->chat_template = h[12];
+    } else {
+        *header_size = LEGACY_HEADER_SIZE;
+        // negative vocab size is hacky way of signaling unshared weights. bit yikes.
+        c->shared_weights = legacy[5] > 0;
+        legacy[5] = abs(legacy[5]);
+        c->dtype = DTYPE_FLOAT32;
+        c->tokenizer = TOKENIZER_SENTENCEPIECE;
+        c->chat_template = CHAT_LLAMA2;
+        c->rope_theta = 10000.0f;
+        c->norm_eps = 1e-5f;
+    }
+    c->dim = legacy[0];
+    c->hidden_dim = legacy[1];
+    c->n_layers = legacy[2];
+    c->n_heads = legacy[3];
+    c->n_kv_heads = legacy[4];
+    c->vocab_size = legacy[5];
+    c->seq_len = legacy[6];
+    if (c->dim < 1 || c->hidden_dim < 1 || c->n_layers < 1 || c->n_heads < 1 || c->n_kv_heads < 1 ||
+        c->vocab_size < 1 || c->seq_len < 1 || c->dim % c->n_heads || c->n_heads % c->n_kv_heads ||
+        c->dtype < DTYPE_FLOAT32 || c->dtype > DTYPE_BFLOAT16) {
+        fprintf(stderr, "%s is not a model file\n", path);
         exit(EXIT_FAILURE);
     }
-    // read in the config header
-    if (fread(config, sizeof(Config), 1, file) != 1) {
-        exit(EXIT_FAILURE);
-    }
-    config->dim = le_int(config->dim);
-    config->hidden_dim = le_int(config->hidden_dim);
-    config->n_layers = le_int(config->n_layers);
-    config->n_heads = le_int(config->n_heads);
-    config->n_kv_heads = le_int(config->n_kv_heads);
-    config->vocab_size = le_int(config->vocab_size);
-    config->seq_len = le_int(config->seq_len);
-    // negative vocab size is hacky way of signaling unshared weights. bit yikes.
-    shared_weights = config->vocab_size > 0 ? 1 : 0;
-    config->vocab_size = abs(config->vocab_size);
-    // figure out the file size
-    fseek(file, 0, SEEK_END);  // move file pointer to end of file
-    *file_size = ftell(file);  // get the file size, in bytes
-    fclose(file);
+}
 
-    // memory map the Transformer weights into the data pointer
-    *fd = open(checkpoint, O_RDONLY);  // open in read only mode
-    if (*fd == -1) {
-        fprintf(stderr, "%s open failed!\n", checkpoint);
+static void read_checkpoint(Transformer* t, const char* path) {
+    Config* c = &t->config;
+    int header_size;
+    off_t file_size;
+    t->fd = open(path, O_RDONLY);  // open in read only mode
+    if (t->fd == -1) {
+        fprintf(stderr, "Couldn't open file %s\n", path);
         exit(EXIT_FAILURE);
     }
-    *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
-    if (*data == MAP_FAILED) {
-        fprintf(stderr, "%s transformer-weights mmap failed!\n", checkpoint);
+    read_config(c, t->fd, path, &header_size);
+    file_size = lseek(t->fd, 0, SEEK_END);
+
+    // memory map the embedding table. everything else is read by pack_weights()
+    t->map_size = header_size + (size_t)c->vocab_size * c->dim * value_size(c->dtype);
+    t->data = mmap(NULL, t->map_size, PROT_READ, MAP_PRIVATE, t->fd, 0);
+    if (t->data == MAP_FAILED) {
+        fprintf(stderr, "%s transformer-weights mmap failed!\n", path);
         exit(EXIT_FAILURE);
     }
-    map_weights(weights, config, (const unsigned int*)((char*)*data + sizeof(Config)), shared_weights);
+    if (map_weights(t, header_size) > file_size) {
+        fprintf(stderr, "%s is too short, incomplete download?\n", path);
+        exit(EXIT_FAILURE);
+    }
 }
 
 void build_transformer(Transformer* t, char* checkpoint_path) {
     // read in the Config and the Weights from the checkpoint
-    read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
+    read_checkpoint(t, checkpoint_path);
     // allocate the RunState buffers
     malloc_run_state(&t->state, &t->config);
     pack_weights(t);
@@ -762,12 +880,8 @@ void build_transformer(Transformer* t, char* checkpoint_path) {
 
 void free_transformer(Transformer* t) {
     // close the memory mapping
-    if (t->data != MAP_FAILED) {
-        munmap((void*)t->data, t->file_size);
-    }
-    if (t->fd != -1) {
-        close(t->fd);
-    }
+    munmap((void*)t->data, t->map_size);
+    close(t->fd);
     free_weights(&t->weights);
     // free the RunState buffers
     free_run_state(&t->state);
@@ -776,7 +890,7 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, float* weight, int size) {
+void rmsnorm(float* o, float* x, float* weight, int size, float eps) {
     // calculate sum of squares
     int j;
     float ss = 0.0f;
@@ -784,7 +898,7 @@ void rmsnorm(float* o, float* x, float* weight, int size) {
         ss += x[j] * x[j];
     }
     ss /= size;
-    ss += 1e-5f;
+    ss += eps;
     ss = 1.0f / sqrtf(ss);
     // normalize and scale
     for (j = 0; j < size; j++) {
@@ -1000,7 +1114,7 @@ float* forward(Transformer* transformer, int token, int pos, int need_logits) {
     int head_size = dim / p->n_heads;
     size_t head_cache = (size_t)p->seq_len * head_size;
     // copy the token embedding into x
-    load_weights(x, w->token_embedding_table + (size_t)token * dim, dim);
+    load_weights(x, 1, w->token_embedding_table + (size_t)token * dim * value_size(p->dtype), dim, p->dtype);
 
     // the RoPE rotation only depends on the position, so it is the same for all layers and heads
     for (i = 0; i < head_size / 2; i++) {
@@ -1019,7 +1133,7 @@ float* forward(Transformer* transformer, int token, int pos, int need_logits) {
         f.values = s->value_cache + l * p->n_kv_heads * head_cache;
 
         // attention rmsnorm
-        rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
+        rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim, p->norm_eps);
 
         // qkv matmuls for this position
         run_parallel(qkv_task, &f, matrix_threads(f.m + WQ));
@@ -1046,7 +1160,7 @@ float* forward(Transformer* transformer, int token, int pos, int need_logits) {
         }
 
         // ffn rmsnorm
-        rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim);
+        rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim, p->norm_eps);
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate everything in the parentheses
@@ -1066,7 +1180,7 @@ float* forward(Transformer* transformer, int token, int pos, int need_logits) {
     }
 
     // final rmsnorm
-    rmsnorm(x, x, w->rms_final_weight, dim);
+    rmsnorm(x, x, w->rms_final_weight, dim, p->norm_eps);
 
     // classifier into logits
     run_parallel(classifier_task, &f, matrix_threads(w->wcls));
@@ -1088,13 +1202,15 @@ typedef struct {
     int vocab_size;
     unsigned int max_token_length;
     unsigned char byte_pieces[512];  // stores all single-byte strings
+    int type;                        // TOKENIZER_...
+    int* merges;                     // BPE only: the two tokens each token is merged from, or -1
 } Tokenizer;
 
 int compare_tokens(const void* a, const void* b) {
     return strcmp(((TokenIndex*)a)->str, ((TokenIndex*)b)->str);
 }
 
-void build_tokenizer(Tokenizer* t, char* tokenizer_path, int vocab_size) {
+void build_tokenizer(Tokenizer* t, char* tokenizer_path, int vocab_size, int type) {
     int i;
     int len;
     unsigned int score_bits;
@@ -1102,6 +1218,8 @@ void build_tokenizer(Tokenizer* t, char* tokenizer_path, int vocab_size) {
 
     // i should have written the vocab_size into the tokenizer file... sigh
     t->vocab_size = vocab_size;
+    t->type = type;
+    t->merges = NULL;
     // malloc space to hold the scores and the strings
     t->vocab = (char**)malloc(vocab_size * sizeof(char*));
     t->vocab_scores = (float*)malloc(vocab_size * sizeof(float));
@@ -1142,6 +1260,16 @@ void build_tokenizer(Tokenizer* t, char* tokenizer_path, int vocab_size) {
         }
         t->vocab[i][len] = '\0';  // add the string terminating token
     }
+    if (type == TOKENIZER_BPE) {
+        t->merges = checked_malloc((size_t)vocab_size * 2 * sizeof(int));
+        if (fread(t->merges, 2 * sizeof(int), vocab_size, file) != vocab_size) {
+            fprintf(stderr, "tokenizer: failed read (E)\n");
+            exit(EXIT_FAILURE);
+        }
+        for (i = 0; i < vocab_size * 2; i++) {
+            t->merges[i] = le_int(t->merges[i]);
+        }
+    }
     fclose(file);
 }
 
@@ -1153,11 +1281,15 @@ void free_tokenizer(Tokenizer* t) {
     free(t->vocab);
     free(t->vocab_scores);
     free(t->sorted_vocab);
+    free(t->merges);
 }
 
 char* decode(Tokenizer* t, int prev_token, int token) {
     unsigned char byte_val;
     char* piece = t->vocab[token];
+    if (t->type == TOKENIZER_BPE) {
+        return piece;  // already the plain bytes
+    }
     // following BOS (1) token, sentencepiece decoder strips any leading whitespace (see PR #89)
     if (prev_token == 1 && piece[0] == ' ') {
         piece++;
@@ -1171,7 +1303,7 @@ char* decode(Tokenizer* t, int prev_token, int token) {
     return piece;
 }
 
-void safe_printf(char* piece) {
+void safe_printf(Tokenizer* t, char* piece) {
     // piece might be a raw byte token, and we only want to print printable chars or whitespace
     // because some of the other bytes can be various control codes, backspace, etc.
     if (piece == NULL) {
@@ -1182,6 +1314,11 @@ void safe_printf(char* piece) {
     }
     if (piece[1] == '\0') {
         unsigned char byte_val = piece[0];
+        // BPE tokens can be a part of an UTF-8 character
+        if (t->type == TOKENIZER_BPE && byte_val >= 0x80) {
+            putchar(byte_val);
+            return;
+        }
         if (!(isprint(byte_val) || isspace(byte_val))) {
             return;  // bad byte, don't print it
         }
@@ -1196,6 +1333,18 @@ int str_lookup(char* str, TokenIndex* sorted_vocab, int vocab_size) {
     tok.str = str;
     res = bsearch(&tok, sorted_vocab, vocab_size, sizeof(TokenIndex), compare_tokens);
     return res != NULL ? res->id : -1;
+}
+
+static void sort_vocab(Tokenizer* t) {
+    int i;
+    if (t->sorted_vocab != NULL) return;
+    // lazily malloc and sort the vocabulary
+    t->sorted_vocab = checked_malloc(t->vocab_size * sizeof(TokenIndex));
+    for (i = 0; i < t->vocab_size; i++) {
+        t->sorted_vocab[i].str = t->vocab[i];
+        t->sorted_vocab[i].id = i;
+    }
+    qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
 }
 
 void encode(Tokenizer* t, char* text, int8_t bos, int8_t eos, int* tokens, int* n_tokens) {
@@ -1215,15 +1364,7 @@ void encode(Tokenizer* t, char* text, int8_t bos, int8_t eos, int* tokens, int* 
         exit(EXIT_FAILURE);
     }
 
-    if (t->sorted_vocab == NULL) {
-        // lazily malloc and sort the vocabulary
-        t->sorted_vocab = malloc(t->vocab_size * sizeof(TokenIndex));
-        for (i = 0; i < t->vocab_size; i++) {
-            t->sorted_vocab[i].str = t->vocab[i];
-            t->sorted_vocab[i].id = i;
-        }
-        qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
-    }
+    sort_vocab(t);
 
     // create a temporary buffer that will store merge candidates of always two consecutive tokens
     // *2 for concat, +1 for null terminator +2 for UTF8 (in case max_token_length is 1)
@@ -1329,6 +1470,136 @@ void encode(Tokenizer* t, char* text, int8_t bos, int8_t eos, int* tokens, int* 
 
     free(str_buffer);
 }
+
+// ----------------------------------------------------------------------------
+// Byte level BPE, as used by SmolLM2. The text is first split into words the same way as in
+// GPT-2, but with every digit on its own. Pairs of tokens are then merged within each word.
+
+enum { CHAR_END, CHAR_SPACE, CHAR_DIGIT, CHAR_LETTER, CHAR_OTHER };
+
+// Class of the UTF-8 character at s. Exact for ASCII, approximate for the rest of Unicode.
+static int char_class(const char* s, int* length) {
+    const unsigned char* u = (const unsigned char*)s;
+    unsigned int c = u[0];
+    int more = 0;
+    int i;
+    *length = 1;
+    if (c == 0) return CHAR_END;
+    if (c < 0x80) {
+        if (c == ' ' || (c >= 9 && c <= 13)) return CHAR_SPACE;
+        if (c >= '0' && c <= '9') return CHAR_DIGIT;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return CHAR_LETTER;
+        return CHAR_OTHER;
+    }
+    if (c >= 0xC2 && c <= 0xDF) {
+        more = 1;
+        c &= 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        more = 2;
+        c &= 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        more = 3;
+        c &= 0x07;
+    }
+    if (more == 0) return CHAR_OTHER;  // not UTF-8
+    for (i = 1; i <= more; i++) {
+        if ((u[i] & 0xC0) != 0x80) return CHAR_OTHER;
+        c = (c << 6) | (u[i] & 0x3F);
+    }
+    *length = more + 1;
+    if (c == 0x85 || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F ||
+        c == 0x205F || c == 0x3000) {
+        return CHAR_SPACE;
+    }
+    if (c == 0xB2 || c == 0xB3 || c == 0xB9 || (c >= 0xBC && c <= 0xBE)) return CHAR_DIGIT;
+    if (c == 0xAA || c == 0xB5 || c == 0xBA) return CHAR_LETTER;
+    if (c < 0xC0 || c == 0xD7 || c == 0xF7 || (c >= 0x300 && c <= 0x36F) || (c >= 0x2000 && c <= 0x2BFF) ||
+        (c >= 0x3001 && c <= 0x3020) || (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xFE00 && c <= 0xFE6F) ||
+        (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0x1F000 && c <= 0x1FAFF) || c >= 0xE0000) {
+        return CHAR_OTHER;
+    }
+    return CHAR_LETTER;
+}
+
+// length of the first word of text in bytes
+static int word_length(const char* text) {
+    static const char* contractions[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
+    int length;
+    int kind = char_class(text, &length);
+    int next_length;
+    int next;
+    int last = 0;
+    int i;
+    if (kind == CHAR_DIGIT) return length;
+    for (i = 0; i < 7; i++) {
+        size_t n = strlen(contractions[i]);
+        if (strncmp(text, contractions[i], n) == 0) return (int)n;
+    }
+    next = char_class(text + length, &next_length);
+    if (text[0] == ' ' && (next == CHAR_LETTER || next == CHAR_OTHER)) {
+        kind = next;  // a single space belongs to the word after it
+    }
+    while (next == kind) {
+        last = length;
+        length += next_length;
+        next = char_class(text + length, &next_length);
+    }
+    // the last one of several spaces is left for the next word
+    if (kind == CHAR_SPACE && last > 0 && (next == CHAR_LETTER || next == CHAR_OTHER)) {
+        return last;
+    }
+    return length;
+}
+
+// Append the tokens of text, at most one per byte. Never creates special tokens.
+static void encode_bpe(Tokenizer* t, const char* text, int* tokens, int* n_tokens) {
+    char* str_buffer = checked_malloc(t->max_token_length * 2 + 1);
+    sort_vocab(t);
+    while (*text != '\0') {
+        int length = word_length(text);
+        int* word = tokens + *n_tokens;
+        int n = 0;
+        int i;
+        for (i = 0; i < length; i++) {
+            int id;
+            str_buffer[0] = text[i];
+            str_buffer[1] = '\0';
+            id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+            if (id != -1) word[n++] = id;  // a few bytes that never occur in text have no token
+        }
+        text += length;
+        while (1) {
+            float best_score = -1e10;
+            int best_id = -1;
+            int best_idx = -1;
+            for (i = 0; i < n - 1; i++) {
+                int id;
+                sprintf(str_buffer, "%s%s", t->vocab[word[i]], t->vocab[word[i + 1]]);
+                id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+                // other pairs can result in the same string, but only one of them is in the merge list
+                if (id != -1 && t->vocab_scores[id] > best_score && t->merges[id * 2] == word[i] &&
+                    t->merges[id * 2 + 1] == word[i + 1]) {
+                    best_score = t->vocab_scores[id];
+                    best_id = id;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == -1) break;
+            word[best_idx] = best_id;
+            n--;
+            for (i = best_idx + 1; i < n; i++) {
+                word[i] = word[i + 1];
+            }
+        }
+        *n_tokens += n;
+    }
+    free(str_buffer);
+}
+
+// special tokens of SmolLM2
+#define BPE_END_OF_TEXT 0
+#define BPE_IM_START 1
+#define BPE_IM_END 2
 
 // ----------------------------------------------------------------------------
 // The Sampler, which takes logits and returns a sampled token
@@ -1517,7 +1788,12 @@ void generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler, 
     // encode the (string) prompt into tokens sequence
 
     prompt_tokens = (int*)malloc((strlen(prompt) + 3) * sizeof(int));  // +3 for '\0', ?BOS, ?EOS
-    encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
+    if (tokenizer->type == TOKENIZER_BPE) {
+        prompt_tokens[num_prompt_tokens++] = BPE_END_OF_TEXT;  // separates the documents in the training data
+        encode_bpe(tokenizer, prompt, prompt_tokens, &num_prompt_tokens);
+    } else {
+        encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
+    }
     if (num_prompt_tokens < 1) {
         fprintf(stderr, "something is wrong, expected at least 1 prompt token\n");
         exit(EXIT_FAILURE);
@@ -1542,13 +1818,13 @@ void generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler, 
         pos++;
 
         // data-dependent terminating condition: the BOS (=1) token delimits sequences
-        if (next == 1) {
+        if (next == 1 || (tokenizer->type == TOKENIZER_BPE && next <= BPE_IM_END)) {
             break;
         }
 
         // print the token as string, decode it with the Tokenizer object
         piece = decode(tokenizer, token, next);
-        if (silent != 1) safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
+        if (silent != 1) safe_printf(tokenizer, piece);  // same as printf("%s", piece), but skips "unsafe" bytes
         fflush(stdout);
         token = next;
 
@@ -1569,110 +1845,144 @@ void generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler, 
     free(prompt_tokens);
 }
 
-void read_stdin(const char* guide, char* buffer, size_t bufsize) {
+// returns 0 at the end of the input
+static int read_stdin(const char* guide, char* buffer, size_t bufsize) {
     // read a line from stdin, up to but not including \n
+    size_t len;
     printf("%s", guide);
-    if (fgets(buffer, bufsize, stdin) != NULL) {
-        size_t len = strlen(buffer);
-        if (len > 0 && buffer[len - 1] == '\n') {
-            buffer[len - 1] = '\0';  // strip newline
-        }
+    fflush(stdout);
+    buffer[0] = '\0';
+    if (fgets(buffer, bufsize, stdin) == NULL) {
+        return 0;
     }
+    len = strlen(buffer);
+    if (len > 0 && buffer[len - 1] == '\n') {
+        buffer[len - 1] = '\0';  // strip newline
+    }
+    return 1;
 }
 
 // ----------------------------------------------------------------------------
 // chat loop
-// I manually inspected the tokens for a few chat conversations compared to
-// python reference and that seemed ok, but this was not thoroughly tested and
-// is not safely implemented, it's more a proof of concept atm.
+
+// <|im_start|>role\ntext<|im_end|>\n
+static void encode_message(Tokenizer* t, const char* role, const char* text, int* tokens, int* n_tokens) {
+    char* str = checked_malloc(strlen(role) + strlen(text) + 2);
+    sprintf(str, "%s\n%s", role, text);
+    tokens[(*n_tokens)++] = BPE_IM_START;
+    encode_bpe(t, str, tokens, n_tokens);
+    tokens[(*n_tokens)++] = BPE_IM_END;
+    encode_bpe(t, "\n", tokens, n_tokens);
+    free(str);
+}
+
+// The tokens of one user turn, to be freed by the caller. system_prompt is NULL after the first one.
+static int* encode_turn(Tokenizer* t, int chat_template, const char* system_prompt, const char* user_prompt,
+                        int* n_tokens) {
+    size_t length = strlen(user_prompt) + (system_prompt ? strlen(system_prompt) : 0);
+    int* tokens = checked_malloc((length + 256) * sizeof(int));  // at most one per byte, and the template
+    *n_tokens = 0;
+    if (system_prompt == NULL) {
+        tokens[(*n_tokens)++] = 2;  // EOS of the previous answer, the same in both templates
+    }
+    if (chat_template == CHAT_CHATML) {
+        if (system_prompt == NULL) {
+            encode_bpe(t, "\n", tokens, n_tokens);
+        } else {
+            if (system_prompt[0] == '\0') {
+                system_prompt = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+            }
+            encode_message(t, "system", system_prompt, tokens, n_tokens);
+        }
+        encode_message(t, "user", user_prompt, tokens, n_tokens);
+        tokens[(*n_tokens)++] = BPE_IM_START;
+        encode_bpe(t, "assistant\n", tokens, n_tokens);
+    } else {
+        // render user/system prompts into the Llama 2 Chat schema
+        char* rendered = checked_malloc(length + 64);
+        int n;
+        if (system_prompt != NULL && system_prompt[0] != '\0') {
+            sprintf(rendered, "[INST] <<SYS>>\n%s\n<</SYS>>\n\n%s [/INST]", system_prompt, user_prompt);
+        } else {
+            sprintf(rendered, "[INST] %s [/INST]", user_prompt);
+        }
+        encode(t, rendered, 1, 0, tokens + *n_tokens, &n);
+        *n_tokens += n;
+        free(rendered);
+    }
+    return tokens;
+}
 
 void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
           char* cli_user_prompt, char* cli_system_prompt, int steps) {
-    // buffers for reading the system prompt and user prompt from stdin
-    // you'll notice they are soomewhat haphazardly and unsafely set atm
-    char system_prompt[512];
-    char user_prompt[512];
-    char rendered_prompt[1152];
-    int num_prompt_tokens = 0;
-    int* prompt_tokens = (int*)malloc(1152 * sizeof(int));
-    int user_idx = 0;
-    float* logits;
-    char* piece;
-    // start the main loop
-    int8_t user_turn = 1;  // user starts
-    int next = 0;          // will store the next token in the sequence
-    int token;             // stores the current token to feed into the transformer
-    int pos = 0;           // position in the sequence
-    while (pos < steps) {
-        // when it is the user's turn to contribute tokens to the dialog...
-        if (user_turn) {
-            // get the (optional) system prompt at position 0
-            if (pos == 0) {
-                // at position 0, the user can also contribute a system prompt
-                if (cli_system_prompt == NULL) {
-                    // system prompt was not passed in, attempt to get it from stdin
-                    read_stdin("Enter system prompt (optional): ", system_prompt, sizeof(system_prompt));
-                } else {
-                    // system prompt was passed in, use it
-                    strcpy(system_prompt, cli_system_prompt);
-                }
+    int chat_template = transformer->config.chat_template;
+    char system_line[4096];
+    char user_line[4096];
+    char* system_prompt = cli_system_prompt;
+    char* user_prompt = cli_user_prompt;
+    int pos = 0;  // position in the sequence
+
+    // get the (optional) system prompt
+    if (system_prompt == NULL) {
+        read_stdin("Enter system prompt (optional): ", system_line, sizeof(system_line));
+        system_prompt = system_line;
+    }
+    while (1) {
+        int* prompt_tokens;
+        int num_prompt_tokens;
+        int token;
+        int next;
+        int i;
+        int first;
+        float* logits = NULL;
+        double start;
+        double answer_start;
+
+        // the first user prompt can be passed in, the others are from stdin
+        if (user_prompt == NULL) {
+            if (!read_stdin("User: ", user_line, sizeof(user_line))) {
+                printf("\n");
+                break;
             }
-            // get the user prompt
-            if (pos == 0 && cli_user_prompt != NULL) {
-                // user prompt for position 0 was passed in, use it
-                strcpy(user_prompt, cli_user_prompt);
-            } else {
-                // otherwise get user prompt from stdin
-                read_stdin("User: ", user_prompt, sizeof(user_prompt));
-            }
-            // render user/system prompts into the Llama 2 Chat schema
-            if (pos == 0 && system_prompt[0] != '\0') {
-                char system_template[] = "[INST] <<SYS>>\n%s\n<</SYS>>\n\n%s [/INST]";
-                sprintf(rendered_prompt, system_template, system_prompt, user_prompt);
-            } else {
-                char user_template[] = "[INST] %s [/INST]";
-                sprintf(rendered_prompt, user_template, user_prompt);
-            }
-            // encode the rendered prompt into tokens
-            encode(tokenizer, rendered_prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-            user_idx = 0;  // reset the user index
-            user_turn = 0;
-            printf("Assistant: ");
+            user_prompt = user_line;
+        }
+        prompt_tokens = encode_turn(tokenizer, chat_template, pos == 0 ? system_prompt : NULL, user_prompt,
+                                    &num_prompt_tokens);
+        user_prompt = NULL;
+        if (num_prompt_tokens >= steps - pos) {
+            fprintf(stderr, "The context of %i tokens is full\n", steps);
+            free(prompt_tokens);
+            break;
         }
 
-        // determine the token to pass into the transformer next
-        if (user_idx < num_prompt_tokens) {
-            // if we are still processing the input prompt, force the next prompt token
-            token = prompt_tokens[user_idx++];
-        } else {
-            // otherwise use the next token sampled from previous turn
+        printf("Assistant: ");
+        fflush(stdout);
+        start = time_in_ms();
+        for (i = 0; i < num_prompt_tokens; i++) {
+            logits = forward(transformer, prompt_tokens[i], pos++, i == num_prompt_tokens - 1);
+        }
+        token = prompt_tokens[num_prompt_tokens - 1];
+        free(prompt_tokens);
+
+        answer_start = time_in_ms();
+        first = pos;
+        while (1) {
+            next = sample(sampler, logits);
+            // EOS (=2) token ends the Assistant turn
+            if (next == 2 || (chat_template == CHAT_CHATML && next < 2)) break;
+            safe_printf(tokenizer, decode(tokenizer, token, next));
+            fflush(stdout);
+            if (pos >= steps) break;
+            logits = forward(transformer, next, pos++, 1);
             token = next;
         }
-        // EOS (=2) token ends the Assistant turn
-        if (token == 2) {
-            user_turn = 1;
-        }
-
-        // forward the transformer to get logits for the next token
-        logits = forward(transformer, token, pos, user_idx >= num_prompt_tokens);
-        pos++;
-        if (user_idx < num_prompt_tokens) {
-            continue;  // still processing the prompt, there is nothing to sample
-        }
-        next = sample(sampler, logits);
-
-        if (next != 2) {
-            // the Assistant is responding, so print its output
-            piece = decode(tokenizer, token, next);
-            safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
-            fflush(stdout);
-        }
-        if (next == 2) {
-            printf("\n");
+        printf("\n");
+        fflush(stdout);
+        if (pos > first) {
+            fprintf(stderr, "[prompt: %i tokens in %.1f s, answer: %i tokens, %.2f tok/s]\n", num_prompt_tokens,
+                    (answer_start - start) / 1000, pos - first, (pos - first) / (time_in_ms() - answer_start) * 1000);
         }
     }
-    printf("\n");
-    free(prompt_tokens);
 }
 
 // ----------------------------------------------------------------------------
@@ -1680,16 +1990,16 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
 #ifndef TESTING
 
 void error_usage() {
-    fprintf(stderr, "Version: 20261210\n");
+    fprintf(stderr, "Version: 20261211\n");
     fprintf(stderr, "Usage:   run <checkpoint> [options]\n");
     fprintf(stderr, "Example: run model.bin -n 256 -i \"Once upon a time\"\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>  temperature in [0,inf], default 1.0\n");
     fprintf(stderr, "  -p <float>  p value in top-p (nucleus) sampling in [0,1] default 0.9\n");
     fprintf(stderr, "  -s <int>    random seed, default time(NULL)\n");
-    fprintf(stderr, "  -n <int>    number of steps to run for, default 256. 0 = max_seq_len\n");
+    fprintf(stderr, "  -n <int>    number of steps to run for, default 256, in chat mode 0. 0 = max_seq_len\n");
     fprintf(stderr, "  -i <string> input prompt\n");
-    fprintf(stderr, "  -z <string> optional path to custom tokenizer\n");
+    fprintf(stderr, "  -z <string> path to tokenizer, default tokenizer.bin or tokenizer_smollm2.bin\n");
     fprintf(stderr, "  -m <string> mode: generate|chat|benchmark, default: generate\n");
     fprintf(stderr, "  -y <string> (optional) system prompt in chat mode\n");
     fprintf(stderr, "  -c <int> number of threads, default 0 = one per online CPU\n");
@@ -1699,10 +2009,10 @@ void error_usage() {
 static int run_main(int argc, char* argv[]) {
     // default parameters
     char* checkpoint_path = NULL;  // e.g. out/model.bin
-    char* tokenizer_path = "tokenizer.bin";
+    char* tokenizer_path = NULL;      // default depends on the model
     float temperature = 1.0f;         // 0.0 = greedy deterministic. 1.0 = original. don't set higher
     float topp = 0.9f;                // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
-    int steps = 256;                  // number of steps to run for
+    int steps = -1;                   // number of steps to run for. -1 = not set
     char* prompt = NULL;              // prompt string
     unsigned long long rng_seed = 0;  // seed rng with time by default
     char* mode = "generate";          // generate|chat
@@ -1742,6 +2052,7 @@ static int run_main(int argc, char* argv[]) {
             rng_seed = atoi(argv[i + 1]);
         } else if (argv[i][1] == 'n') {
             steps = atoi(argv[i + 1]);
+            if (steps < 0) steps = 0;
         } else if (argv[i][1] == 'i') {
             prompt = argv[i + 1];
         } else if (argv[i][1] == 'z') {
@@ -1761,7 +2072,7 @@ static int run_main(int argc, char* argv[]) {
     if (rng_seed <= 0) rng_seed = (unsigned int)time(NULL);
     if (temperature < 0.0) temperature = 0.0;
     if (topp < 0.0 || 1.0 < topp) topp = 0.9;
-    if (steps < 0) steps = 0;
+    if (steps < 0) steps = strcmp(mode, "chat") == 0 ? 0 : 256;
 
     if (CPU_COUNT < 0) CPU_COUNT = 1;
     if (CPU_COUNT == 0) CPU_COUNT = online_cpus();
@@ -1775,7 +2086,10 @@ static int run_main(int argc, char* argv[]) {
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len;  // ovrerride to ~max length
 
     // build the Tokenizer via the tokenizer .bin file
-    build_tokenizer(&tokenizer, tokenizer_path, transformer.config.vocab_size);
+    if (tokenizer_path == NULL) {
+        tokenizer_path = transformer.config.tokenizer == TOKENIZER_BPE ? "tokenizer_smollm2.bin" : "tokenizer.bin";
+    }
+    build_tokenizer(&tokenizer, tokenizer_path, transformer.config.vocab_size, transformer.config.tokenizer);
 
     // build the Sampler
     build_sampler(&sampler, transformer.config.vocab_size, temperature, topp, rng_seed);

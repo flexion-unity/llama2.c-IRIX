@@ -3,6 +3,8 @@ core
 # Downloaded models
 stories15M.bin
 stories110M.bin
+smollm2-*.bin
+smollm2-*/
 
 # Object files
 *.o
