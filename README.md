@@ -40,7 +40,21 @@ If you have enough RAM and CPU power (like 16 CPUs on numalink), you can also tr
 wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin
 ```
 
+To run the simple 15M (or 110M) stories model:
+
+```sh
+./run.mipspro-ip35 stories15M.bin
+```
+
+This should generate a short story and uses one thread per available CPU. The 15M model can run at about 117 token/sec on 16x 600 MHz MIPS R14000 machine.
+
+You can also use the `-c` option to override number of threads. `--help` will print more options.
+
+
 ## SmolLM2: a model you can talk to
+
+Warning: for "big iron" only :) You can expect about 5 tok/sec with the smollm2-360M model on a Origin 300 rack with a total of 16x 600 MHz R14000 CPUs and 6 GB RAM.
+
 
 [SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) answers a wide range of questions. It has to be converted first, on a PC with Python 3 and numpy:
 
@@ -78,16 +92,3 @@ If that still runs out of memory, check the limits of your shell (`limit` in csh
 
 The context is limited to 2048 tokens. `convert_smollm2.py --seq-len` changes that, but a longer one needs more memory.
 
-## Run llama2
-
-Quick test:
-
-```sh
-./run.mipspro-ip35 stories15M.bin
-```
-
-This should generate a short story and uses one thread per available CPU.
-
-You can also use the `-c` option to override number of threads.
-
-`--help` will print more options.
